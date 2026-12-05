@@ -36,6 +36,9 @@ jobs:
 
       - run: pip install jsonschema
 
+      - name: Test catalog promotion and collision repair
+        run: python -m unittest discover -s tools -p 'test_promote.py'
+
       - name: Validate unique catalog IDs and assets
         run: python tools/check_unique_ids.py
 

@@ -1,42 +1,36 @@
 #!/usr/bin/env python3
-"""Promote new entries from this (staging) catalog to the official one.
+"""Promote new staging entries to the official catalog.
 
-An entry counts as "new" when its apps/<platform>/<file>.json exists here but
-has no same-named counterpart in the official catalog's apps/<platform>/ -
-see README's "Adding your homebrew" section for the staging-then-promotion
-flow this automates. Only brand-new files are touched: an entry that exists
-in both catalogs but has drifted (edited here after already being promoted,
-say) is left alone - reconciling an existing prod entry is a different, more
-sensitive operation than shipping a new one, and not something this script
-guesses at.
+Published production IDs never change. A new entry with a conflicting or
+retired platform-scoped ID gets a fresh ID from both catalogs' unused space.
+Its staging JSON and assets are renamed as needed, and the same corrected
+entry is promoted. Existing production metadata is not overwritten.
 
-For each new entry this copies its JSON file and icon over, then validates
-the official catalog's apps/ still passes its own schema - using the
-official repo's own tools/build_catalog.py, not this one, since that's the
-copy that's actually authoritative for what gets published. On failure
-(schema violation, or an id/icon collision with something already in prod)
-everything just-copied is rolled back and nothing is committed. On success,
-one commit is created listing every promoted entry by name. Nothing is
-pushed - review with `git show`, then push by hand (or pass --push).
+Validate the entire plan before writing. Repairs and promotions are
+committed in their respective repositories; --push publishes staging first.
+Dry runs only inspect the current local checkouts and never write.
 
 Usage:
-    python tools/promote.py                     # promote + commit
-    python tools/promote.py --dry-run            # show what would be promoted
+    python tools/promote.py
+    python tools/promote.py --dry-run
+    python tools/promote.py --push
     python tools/promote.py --prod-dir ../other-catalog
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import importlib.util
 import json
-import shutil
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-PLATFORMS = ["vita", "psp"]
+PLATFORMS = ("vita", "psp")
+MAX_ID = 9999
 
 
 def log(msg: str) -> None:
@@ -49,70 +43,329 @@ def git(*args: str, cwd: Path) -> str:
     ).stdout.strip()
 
 
-def ensure_clean(repo_dir: Path, label: str) -> None:
-    status = git("status", "--porcelain", cwd=repo_dir)
+def ensure_clean(root: Path, label: str) -> None:
+    status = git("status", "--porcelain", cwd=root)
     if status:
-        raise SystemExit(
-            f"{label} ({repo_dir}) has uncommitted changes - commit, stash, "
-            f"or discard them before promoting:\n{status}"
-        )
+        raise SystemExit(f"{label} ({root}) has uncommitted changes:\n{status}")
 
 
-def sync_prod(prod_dir: Path) -> None:
-    """Fast-forward only: refuses to guess through a real divergence."""
-    git("fetch", "origin", cwd=prod_dir)
+def sync_repo(root: Path) -> None:
+    """Never merge divergent histories or change branches."""
+    if git("branch", "--show-current", cwd=root) != "main":
+        raise SystemExit(f"{root}: switch to main before promoting")
+    git("fetch", "origin", cwd=root)
     try:
-        git("merge", "--ff-only", "origin/main", cwd=prod_dir)
+        git("merge", "--ff-only", "origin/main", cwd=root)
     except subprocess.CalledProcessError as e:
-        raise SystemExit(
-            f"{prod_dir} can't fast-forward to origin/main - resolve manually:\n{e.stderr}"
-        )
+        raise SystemExit(f"{root} cannot fast-forward to origin/main:\n{e.stderr}")
 
 
-def find_new_entries(test_dir: Path, prod_dir: Path) -> list[tuple[str, Path]]:
-    """(platform, path-in-test) for every apps/<platform>/*.json that has no
-    same-named counterpart in the prod catalog yet."""
-    new_entries = []
+def read_entries(root: Path) -> list[tuple[Path, dict]]:
+    entries = []
     for platform in PLATFORMS:
-        test_platform_dir = test_dir / "apps" / platform
-        prod_platform_dir = prod_dir / "apps" / platform
-        if not test_platform_dir.exists():
-            continue
-        for path in sorted(test_platform_dir.glob("*.json")):
+        for path in sorted((root / "apps" / platform).glob("*.json")):
             if path.name.startswith("_"):
                 continue
-            if not (prod_platform_dir / path.name).exists():
-                new_entries.append((platform, path))
-    return new_entries
+            entry = json.loads(path.read_text(encoding="utf-8"))
+            if entry.get("platform") != platform:
+                raise SystemExit(f"{path}: platform does not match directory")
+            number = entry.get("id")
+            if type(number) is not int or not 1 <= number <= MAX_ID:
+                raise SystemExit(f"{path}: invalid ID {number}")
+            entries.append((path.relative_to(root), entry))
+    return entries
+
+
+def slug(path: Path) -> str:
+    return re.sub(r"^\d+-", "", path.stem)
+
+
+def same_app(path: Path, entry: dict, other_path: Path, other: dict) -> bool:
+    """Recognize a renamed app, without equating unrelated apps sharing an ID."""
+    if entry["platform"] != other["platform"] or slug(path) != slug(other_path):
+        return False
+    same_name = entry["name"].casefold() == other["name"].casefold()
+    repo = entry.get("repo", "").casefold()
+    same_repo = bool(repo) and repo == other.get("repo", "").casefold()
+    titleid = entry.get("titleid")
+    same_title = bool(titleid) and titleid == other.get("titleid")
+    url = entry.get("direct_url")
+    same_url = bool(url) and url == other.get("direct_url")
+    return (same_name and (same_repo or same_title or same_url)) or (same_repo and same_title)
+
+
+def download_cache(root: Path) -> dict:
+    path = root / "cache/downloads.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+
+def reserved_ids(root: Path, entries: list[tuple[Path, dict]], cache: dict) -> dict[str, set[int]]:
+    used = {platform: set() for platform in PLATFORMS}
+    for path, entry in entries:
+        platform = entry["platform"]
+        used[platform].add(entry["id"])
+        match = re.match(r"^(\d+)-", path.name)
+        if match:
+            used[platform].add(int(match[1]))
+    # Retired IDs may still be stored in users' favourites.
+    history = git("log", "--all", "--format=", "--name-only", "--", "apps", cwd=root)
+    for platform, number in re.findall(r"^apps/(vita|psp)/(\d+)-", history, re.M):
+        used[platform].add(int(number))
+    for key in cache:
+        match = re.fullmatch(r"(vita|psp):(\d+)", key)
+        if match:
+            used[match[1]].add(int(match[2]))
+    return used
+
+
+def allocate_id(used: set[int]) -> int:
+    candidate = max(used, default=0) + 1
+    if candidate > MAX_ID:
+        candidate = next((i for i in range(1, MAX_ID + 1) if i not in used), 0)
+    if not candidate:
+        raise SystemExit("No unused catalog IDs remain")
+    used.add(candidate)
+    return candidate
+
+
+def asset_path(directory: str, name: str) -> Path:
+    path = Path(name)
+    if not name or path.is_absolute() or ".." in path.parts or "\\" in name:
+        raise SystemExit(f"Unsafe asset path: {name}")
+    if directory:
+        if path.name != name:
+            raise SystemExit(f"Expected asset basename: {name}")
+        return Path(directory) / path
+    if len(path.parts) < 2 or path.parts[0] != "screenshots":
+        raise SystemExit(f"Expected screenshot under screenshots/: {name}")
+    return path
+
+
+def assets(entry: dict) -> list[Path]:
+    result = [asset_path("icons_" + entry["platform"], entry["icon"])]
+    result.extend(asset_path("", shot) for shot in entry.get("screenshots", []))
+    if entry.get("trailer"):
+        result.append(asset_path("videos", entry["trailer"]))
+    return result
+
+
+def json_bytes(entry: dict) -> bytes:
+    return (json.dumps(entry, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+def planned_data(root: Path, changes: dict, path: Path) -> bytes | None:
+    if path in changes:
+        return changes[path]
+    target = root / path
+    if (not target.resolve().is_relative_to(root.resolve())
+            or target.is_symlink() or (target.exists() and not target.is_file())):
+        raise SystemExit(f"Unsafe file path: {target}")
+    return target.read_bytes() if target.is_file() else None
+
+
+def unique_asset(path: Path, unavailable, max_name: int) -> Path:
+    index = 1
+    while True:
+        serial = "" if index == 1 else f"-{index}"
+        limit = max_name - len(serial) - len(path.suffix)
+        if limit < 1:
+            raise SystemExit(f"Cannot allocate a safe asset filename for {path}")
+        candidate = path.with_name(path.stem[:limit] + serial + path.suffix)
+        if not unavailable(candidate):
+            return candidate
+        index += 1
+
+
+def plan_promotion(test_dir: Path, prod_dir: Path):
+    test_entries = read_entries(test_dir)
+    prod_entries = read_entries(prod_dir)
+    stage_cache = download_cache(test_dir)
+    stage_ids = reserved_ids(test_dir, test_entries, stage_cache)
+    prod_ids = reserved_ids(prod_dir, prod_entries, download_cache(prod_dir))
+    used = {p: stage_ids[p] | prod_ids[p] for p in PLATFORMS}
+    occupied = {(e["platform"], e["id"]) for _, e in prod_entries}
+    stage_counts = Counter((e["platform"], e["id"]) for _, e in test_entries)
+    prod_by_slug = {}
+    for path, entry in prod_entries:
+        prod_by_slug.setdefault((entry["platform"], slug(path)), []).append((path, entry))
+    stage_changes, prod_changes = {}, {}
+    stage_final = dict(test_entries)
+    prod_final = dict(prod_entries)
+    stage_refs = Counter(asset for _, e in test_entries for asset in assets(e))
+    prod_refs = {asset for _, e in prod_entries for asset in assets(e)}
+    reserved_assets = set(stage_refs) | prod_refs
+    prod_icon_names = {e["icon"] for _, e in prod_entries}
+    stage_icon_counts = Counter(e["icon"] for _, e in test_entries)
+    promoted = []
+    cache_changed = False
+
+    for path, original in test_entries:
+        platform, old_id = original["platform"], original["id"]
+        matches = [
+            (p, e) for p, e in prod_by_slug.get((platform, slug(path)), [])
+            if same_app(path, original, p, e)
+        ]
+        if matches:
+            # Older versions of promote.py copied only icons. Restore missing
+            # assets for an existing app only when staging has the exact reference.
+            source_assets = set(assets(original))
+            for _, existing in matches:
+                for source in assets(existing):
+                    if source not in source_assets or planned_data(prod_dir, prod_changes, source) is not None:
+                        continue
+                    data = planned_data(test_dir, {}, source)
+                    if data is not None:
+                        prod_changes[source] = data
+                        log(f"  Restore missing production asset: {source}")
+            continue
+
+        entry = dict(original)
+        new_path = path
+        if (platform, old_id) in occupied or old_id in prod_ids[platform] or path in prod_final:
+            new_id = allocate_id(used[platform])
+            entry["id"] = new_id
+            new_path = path.with_name(f"{new_id:04d}-{slug(path)}.json")
+            log(f"  ID collision [{platform}] {old_id} -> {new_id}: {path.name}")
+            old_key, new_key = f"{platform}:{old_id}", f"{platform}:{new_id}"
+            if stage_counts[(platform, old_id)] == 1 and old_key in stage_cache:
+                stage_cache[new_key] = stage_cache.pop(old_key)
+                cache_changed = True
+            elif stage_counts[(platform, old_id)] > 1 and old_key in stage_cache:
+                log(f"  Ambiguous shared download cache {old_key}: not transferred to {new_key}")
+        occupied.add((platform, entry["id"]))
+        if new_path in prod_final or (new_path != path and new_path in stage_final):
+            raise SystemExit(f"Unexpected destination collision: {new_path}")
+
+        old_assets = assets(original)
+        new_assets = []
+        for index, source in enumerate(old_assets):
+            data = planned_data(test_dir, {}, source)
+            if data is None:
+                raise SystemExit(f"{path}: missing asset {source}")
+            is_icon = index == 0
+            is_trailer = source.parts[0] == "videos"
+            prod_data = planned_data(prod_dir, prod_changes, source)
+            rename = (
+                new_path != path
+                or (prod_data is not None and prod_data != data)
+                or (source in prod_refs and prod_data is None)
+                or (is_icon and (source.name in prod_icon_names or stage_icon_counts[source.name] > 1))
+            )
+            target = source
+            if rename:
+                stem = new_path.stem[:54]
+                if is_icon:
+                    candidate = source.with_name(stem + ".png")
+                elif is_trailer:
+                    candidate = source.with_name(stem + source.suffix)
+                else:
+                    candidate = source.with_name(f"{stem}-{index}{source.suffix}")
+
+                def unavailable(p):
+                    return (
+                        p in reserved_assets or p in stage_changes or p in prod_changes
+                        or planned_data(test_dir, {}, p) is not None
+                        or planned_data(prod_dir, {}, p) is not None
+                        or (is_icon and (p.name in prod_icon_names or stage_icon_counts[p.name] > 0))
+                    )
+
+                max_name = 65 if is_icon else 56 if is_trailer else 120 - len(candidate.parent.as_posix()) - 1
+                target = unique_asset(candidate, unavailable, max_name)
+                stage_changes[target] = data
+                stage_refs[source] -= 1
+                stage_refs[target] += 1
+                if stage_refs[source] == 0:
+                    stage_changes[source] = None
+                log(f"  Asset: {source} -> {target}")
+
+            if planned_data(prod_dir, prod_changes, target) != data:
+                prod_changes[target] = data
+            prod_refs.add(target)
+            new_assets.append(target)
+            if is_icon:
+                prod_icon_names.add(target.name)
+
+        entry["icon"] = new_assets[0].name
+        if "screenshots" in original:
+            entry["screenshots"] = [p.as_posix() for p in new_assets if p.parts[0] == "screenshots"]
+        if original.get("trailer"):
+            entry["trailer"] = next(p.name for p in new_assets if p.parts[0] == "videos")
+        if entry != original or path != new_path:
+            if path != new_path:
+                stage_changes[path] = None
+                del stage_final[path]
+            stage_changes[new_path] = json_bytes(entry)
+            stage_final[new_path] = entry
+        prod_changes[new_path] = json_bytes(entry)
+        prod_final[new_path] = entry
+        promoted.append((platform, entry))
+        log(f"  [{platform}] {entry['id']}: {new_path.name}")
+
+    if cache_changed:
+        stage_changes[Path("cache/downloads.json")] = json_bytes(dict(sorted(stage_cache.items())))
+    return promoted, stage_changes, prod_changes, list(stage_final.items()), list(prod_final.items())
 
 
 def load_prod_build_catalog(prod_dir: Path):
-    """Import the prod repo's own tools/build_catalog.py so validation uses
-    its schema and rules - the two catalogs are meant to stay identical, but
-    prod's copy is the one that's actually authoritative."""
     module_path = prod_dir / "tools" / "build_catalog.py"
     spec = importlib.util.spec_from_file_location("prod_build_catalog", module_path)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # Loading a validator during a dry run must not create __pycache__.
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous
     return module
 
 
-def copy_entry(platform: str, test_path: Path, test_dir: Path, prod_dir: Path) -> list[Path]:
-    prod_path = prod_dir / "apps" / platform / test_path.name
-    prod_path.write_text(test_path.read_text())
+def restore_changes(root: Path, originals: dict) -> None:
+    for path, data in originals.items():
+        target = root / path
+        if data is None:
+            target.unlink(missing_ok=True)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
 
-    entry = json.loads(test_path.read_text())
-    icon_name = entry["icon"]
-    icon_subdir = "icons_vita" if platform == "vita" else "icons_psp"
-    src_icon = test_dir / icon_subdir / icon_name
-    dst_icon = prod_dir / icon_subdir / icon_name
-    if not src_icon.exists():
-        raise SystemExit(f"{test_path.name}: icon {icon_name} not found at {src_icon}")
-    shutil.copyfile(src_icon, dst_icon)
-    return [prod_path, dst_icon]
+
+def apply_changes(root: Path, changes: dict) -> dict:
+    originals = {p: planned_data(root, {}, p) for p in changes}
+    try:
+        for path, data in changes.items():
+            target = root / path
+            if data is None:
+                target.unlink(missing_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+    except BaseException:
+        restore_changes(root, originals)
+        raise
+    return originals
+
+
+def commit_changes(root: Path, changes: dict, message: str) -> None:
+    if not changes:
+        return
+    ensure_clean(root, str(root))
+    originals = apply_changes(root, changes)
+    paths = [str(p) for p in changes]
+    try:
+        git("add", "-A", "--", *paths, cwd=root)
+        git("commit", "-m", message, cwd=root)
+    except BaseException:
+        try:
+            git("restore", "--staged", "--", *paths, cwd=root)
+        finally:
+            restore_changes(root, originals)
+        raise
 
 
 def commit_message(promoted: list[tuple[str, dict]]) -> str:
+    if not promoted:
+        return "Restore missing catalog assets from staging"
     count = len(promoted)
     title = f"Promote {count} new {'entry' if count == 1 else 'entries'} from the test catalog"
     lines = [f"- {entry['name']} ({platform}, id {entry['id']})" for platform, entry in promoted]
@@ -123,71 +376,68 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument(
-        "--test-dir", type=Path, default=ROOT,
-        help="Path to the staging catalog's working copy (default: this repo)",
-    )
-    parser.add_argument(
-        "--prod-dir", type=Path, default=ROOT.parent / "NeoVitaDB-Catalog",
-        help="Path to the official catalog's working copy (default: sibling NeoVitaDB-Catalog/)",
-    )
-    parser.add_argument("--dry-run", action="store_true", help="Show what would be promoted, change nothing")
-    parser.add_argument("--no-sync", action="store_true", help="Skip fetching/fast-forwarding the prod checkout first")
-    parser.add_argument("--push", action="store_true", help="Push the promotion commit after creating it")
+    parser.add_argument("--test-dir", type=Path, default=ROOT)
+    parser.add_argument("--prod-dir", type=Path, default=ROOT.parent / "NeoVitaDB-Catalog")
+    parser.add_argument("--dry-run", action="store_true", help="Preview and validate without writing")
+    parser.add_argument("--no-sync", action="store_true", help="Skip fetching/fast-forwarding both checkouts")
+    parser.add_argument("--push", action="store_true", help="Push staging repairs first, then production")
     args = parser.parse_args()
+    test_dir, prod_dir = args.test_dir.resolve(), args.prod_dir.resolve()
+    if test_dir == prod_dir:
+        raise SystemExit("Staging and production must be different checkouts")
+    if not (test_dir / "apps").is_dir():
+        raise SystemExit(f"{test_dir} does not look like a staging catalog")
+    if not (prod_dir / "tools" / "build_catalog.py").is_file():
+        raise SystemExit(f"{prod_dir} does not look like a production catalog")
+    if not args.dry_run:
+        ensure_clean(prod_dir, "Official catalog")
+        if not args.no_sync:
+            ensure_clean(test_dir, "Staging catalog")
+            sync_repo(test_dir)
+            sync_repo(prod_dir)
+    elif not args.no_sync:
+        log("Dry run uses the current local checkouts without fetching or merging.")
 
-    test_dir = args.test_dir.resolve()
-    prod_dir = args.prod_dir.resolve()
-    if not (prod_dir / "tools" / "build_catalog.py").exists():
-        raise SystemExit(f"{prod_dir} doesn't look like a NeoVitaDB catalog checkout (no tools/build_catalog.py)")
-
-    ensure_clean(prod_dir, "Official catalog")
-    if not args.no_sync:
-        sync_prod(prod_dir)
-
-    new_entries = find_new_entries(test_dir, prod_dir)
-    if not new_entries:
+    promoted, stage_changes, prod_changes, stage_entries, prod_entries = plan_promotion(test_dir, prod_dir)
+    if not prod_changes:
         log("Nothing new to promote.")
         return
 
-    log(f"{len(new_entries)} new entr{'y' if len(new_entries) == 1 else 'ies'}:")
-    for platform, path in new_entries:
-        log(f"  - {path.relative_to(test_dir)}")
-
+    try:
+        import jsonschema  # Required: build_catalog otherwise skips validation.
+    except ImportError:
+        raise SystemExit("Install jsonschema before promoting: python -m pip install jsonschema")
+    validator = load_prod_build_catalog(prod_dir)
+    validator.validate(prod_entries)
+    if stage_changes:
+        validator.validate(stage_entries)
+    log(f"Validated {len(promoted)} new entries; {len(stage_changes)} staging and {len(prod_changes)} production file changes.")
     if args.dry_run:
         return
 
-    promoted = []
-    copied_paths = []
-    for platform, test_path in new_entries:
-        entry = json.loads(test_path.read_text())
-        copied_paths += copy_entry(platform, test_path, test_dir, prod_dir)
-        promoted.append((platform, entry))
-
-    prod_build_catalog = load_prod_build_catalog(prod_dir)
-    prod_entries = []
-    for path in sorted((prod_dir / "apps").glob("**/*.json")):
-        if path.name.startswith("_"):
-            continue
-        prod_entries.append((path, json.loads(path.read_text())))
-    try:
-        prod_build_catalog.validate(prod_entries)
-    except SystemExit as e:
-        for path in copied_paths:
-            path.unlink(missing_ok=True)
-        raise SystemExit(f"Validation failed after copying, rolled back: {e}")
-
+    if stage_changes:
+        commit_changes(test_dir, stage_changes, "Repair catalog IDs and assets before promotion")
+        log(f"Committed staging repairs in {test_dir}")
     message = commit_message(promoted)
-    git("add", *[str(p.relative_to(prod_dir)) for p in copied_paths], cwd=prod_dir)
-    git("commit", "-m", message, cwd=prod_dir)
+    try:
+        commit_changes(prod_dir, prod_changes, message)
+    except BaseException:
+        if stage_changes:
+            log("Production commit failed; staging repair is already committed and can be reused on retry.")
+        raise
     log(f"Committed in {prod_dir}:\n{message}")
 
     if args.push:
+        if stage_changes:
+            git("push", cwd=test_dir)
         git("push", cwd=prod_dir)
         log("Pushed.")
     else:
-        log("Not pushed - review with `git show`, then `git push` in the official catalog.")
+        log("Not pushed - review and push staging repairs (if any), then production.")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except subprocess.CalledProcessError as e:
+        raise SystemExit(f"Git command failed: {' '.join(e.cmd)}\n{e.stderr or e.stdout}")

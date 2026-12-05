@@ -14,20 +14,38 @@ discretion — merged here is not the same as trusted there.
 
 For the maintainer, `tools/promote.py` automates that copy: it finds every
 entry that exists here but not yet in a sibling checkout of the official
-catalog, copies each one's JSON and icon over, validates the result against
-the official catalog's own schema (rolling back if that fails), and creates
-one commit listing every promoted entry by name. It never touches an entry
-that already exists in both (even if it has drifted) and never pushes unless
-told to:
+catalog, copies each entry's JSON, icon, screenshots and local trailer, and
+validates the planned changes against the official catalog's own schema
+before writing. Existing production entries keep their IDs and metadata.
+If an incoming entry's ID is already occupied or retired in production, the
+script automatically selects an unused ID for that platform in both catalogs,
+including their Git history and download caches. It renames the staging JSON
+and conflicting assets, updates their references, and migrates an unambiguous
+staging download-cache key. Shared assets are preserved when still referenced.
+It also restores missing production assets when the same entry in staging
+has the exact referenced file. Re-running a promotion does not duplicate
+entries that were previously renumbered.
+
+Staging repairs and production promotions are committed in their respective
+repositories. Nothing is pushed unless requested; with `--push`, any staging
+repair is pushed before production. An ambiguous shared download-cache key is
+not copied to a new ID, to avoid attributing another app's downloads to it.
+Renumbering a staging entry can invalidate its old staging favourites; an
+already published production entry is never renumbered.
 
 ```
 python tools/promote.py              # promote + commit locally
-python tools/promote.py --dry-run    # show what would be promoted
+python tools/promote.py --dry-run    # preview and validate current local checkouts, no writes
 python tools/promote.py --push       # promote, commit, and push
 ```
 
 It assumes the official catalog is checked out as a sibling directory named
-`NeoVitaDB-Catalog`; pass `--prod-dir` to point elsewhere.
+`NeoVitaDB-Catalog`; pass `--prod-dir` to point elsewhere. Normal runs
+fast-forward both clean main branches before planning; `--no-sync` skips
+that step. Dry runs never fetch or merge, so update the checkouts first if
+you want to preview the latest remote catalogs. Install `jsonschema` before
+running the script. Run its offline regression suite with
+`python -m unittest discover -s tools -p 'test_promote.py'`.
 
 If you want to actually use this catalog yourself (to try entries before
 they're promoted), add its URL to `catalogs.cfg` on your device:
