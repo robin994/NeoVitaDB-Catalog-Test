@@ -1,0 +1,18 @@
+{
+  "id": 2391,
+  "name": "Princesse Lila",
+  "author": "Hoopshaker",
+  "category": "game",
+  "platform": "vita",
+  "titleid": "PRLA00001",
+  "repo": "Hoopshaker/princesse-lila",
+  "asset": "*.vpk",
+  "prerelease": false,
+  "icon": "2391-princesse-lila.png",
+  "description": "A first platformer for young children (about 4 years old) who cannot read yet. All instructions are spoken in French. No death, no timer, no game over: every button jumps. Six short levels teach walking, jumping, holding to jump higher, climbing, gaps, snails and moving clouds.\nUn premier jeu de plateforme pour les petits (environ 4 ans) qui ne savent pas encore lire : toutes les consignes sont dites a voix haute en francais. Ni mort, ni chrono, ni game over.",
+  "requirements": "",
+  "screenshots": [],
+  "trophies": false,
+  "ai": false,
+  "ai_assisted": true
+}
