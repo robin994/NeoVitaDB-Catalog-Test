@@ -13,5 +13,6 @@
   "requirements": "All game data is included in the VPK.",
   "screenshots": [],
   "trophies": false,
-  "ai_assisted": true
+  "ai_assisted": true,
+  "trusted": false
 }
