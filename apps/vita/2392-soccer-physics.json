@@ -9,7 +9,7 @@
   "asset": "*.vpk",
   "prerelease": false,
   "icon": "2392-soccer-physics.png",
-  "description": "Soccer Physics is a native PS Vita port of Otto-Ville Ojala’s soccer game. Each team uses one button to jump and kick. Play against the CPU or share the screen with a second player. Matches support first-to-five and endless play, with randomized rounds that change the pitch, ball or goals.",
+  "description": "Jump and kick with one button in this PS Vita port of Otto-Ville Ojala’s Soccer Physics. Share a Vita with a friend or face the CPU in first-to-five or endless matches. Pitches, balls and goals change between rounds. Press Square in the menu to cycle through Normal, Godlike and Nightmare. Nightmare anticipates the ball’s path and saves which interception timings work best across offline matches.",
   "requirements": "All game data is included in the VPK.",
   "screenshots": [],
   "trophies": false,
