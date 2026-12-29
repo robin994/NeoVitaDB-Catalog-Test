@@ -161,6 +161,92 @@ class PromotionTests(unittest.TestCase):
         self.assertIn("Nothing new", self.cli().stderr)
         self.assert_clean()
 
+    def edit(self, root, path, **changes):
+        entry = json.loads((root / path).read_text())
+        entry.update(changes)
+        self.put(root, path, entry)
+        self.commit(root)
+
+    def prod_entry(self, path):
+        return json.loads((self.prod / path).read_text())
+
+    def test_updates_existing_entry_when_staging_is_ahead(self):
+        path = "apps/vita/0001-game.json"
+        for root in (self.stage, self.prod):
+            self.entry(root, 1, "game", trusted=False)
+        self.snapshot()
+        self.edit(self.prod, path, trusted=True)
+        self.put(self.stage, "screenshots/0001-1.png", b"shot")
+        self.put(self.stage, "icons_vita/0001-game.png", b"new icon")
+        self.edit(self.stage, path, description="Better", ai_assisted=True, screenshots=["screenshots/0001-1.png"])
+        self.assertIn("0 new and 1 updated", self.cli("--dry-run").stderr)
+        self.assertEqual(self.prod_entry(path)["description"], "Fixture")
+        self.cli()
+        entry = self.prod_entry(path)
+        self.assertEqual((entry["id"], entry["description"], entry["ai_assisted"], entry["trusted"]), (1, "Better", True, True))
+        self.assertEqual((self.prod / "screenshots/0001-1.png").read_bytes(), b"shot")
+        self.assertEqual((self.prod / "icons_vita/0001-game.png").read_bytes(), b"new icon")
+        self.assertEqual(git(self.prod, "log", "-1", "--format=%s"), "Update 1 entry from the test catalog")
+        self.assertIn("Nothing new", self.cli().stderr)
+        self.assert_clean()
+
+    def test_never_reverts_newer_or_diverged_production(self):
+        newer, both, icon = (f"apps/vita/000{i}-{n}.json" for i, n in ((1, "newer"), (2, "both"), (3, "icon")))
+        for root in (self.stage, self.prod):
+            for number, name in ((1, "newer"), (2, "both"), (3, "icon")):
+                self.entry(root, number, name)
+        self.snapshot()
+        self.edit(self.prod, newer, description="Production fix")
+        self.edit(self.prod, both, description="Production text")
+        self.edit(self.stage, both, description="Staging text")
+        self.put(self.prod, "icons_vita/0003-icon.png", b"production icon")
+        self.commit(self.prod)
+        result = self.cli().stderr
+        self.assertIn("production is newer", result)
+        self.assertIn("edited on both sides", result)
+        self.assertIn("Nothing new", result)
+        self.assertEqual(self.prod_entry(newer)["description"], "Production fix")
+        self.assertEqual(self.prod_entry(both)["description"], "Production text")
+        self.assertEqual((self.prod / "icons_vita/0003-icon.png").read_bytes(), b"production icon")
+        self.assert_clean()
+
+    def test_store_prerelease_flag_stays_in_staging(self):
+        path = "apps/vita/0001-store.json"
+        for root in (self.stage, self.prod):
+            self.entry(root, 1, "store", prerelease=False)
+        self.snapshot()
+        self.edit(self.stage, path, prerelease=True)
+        self.assertIn("Nothing new", self.cli().stderr)
+        self.edit(self.stage, path, description="Better")
+        self.cli()
+        entry = self.prod_entry(path)
+        self.assertEqual((entry["description"], entry["prerelease"]), ("Better", False))
+
+    def test_app_listed_twice_updates_the_matching_id(self):
+        for root in (self.stage, self.prod):
+            for number in (1, 2):
+                self.entry(root, number, "game", filename=f"000{number}-game.json")
+        self.snapshot()
+        self.edit(self.stage, "apps/vita/0002-game.json", description="Better")
+        self.cli()
+        self.assertEqual(self.prod_entry("apps/vita/0001-game.json")["description"], "Fixture")
+        self.assertEqual(self.prod_entry("apps/vita/0002-game.json")["description"], "Better")
+        self.assert_clean()
+
+    def test_update_and_new_entry_together(self):
+        for root in (self.stage, self.prod):
+            self.entry(root, 1, "game")
+        self.snapshot()
+        self.entry(self.stage, 2, "fresh")
+        self.edit(self.stage, "apps/vita/0001-game.json", description="Better")
+        self.cli()
+        self.assertEqual(
+            git(self.prod, "log", "-1", "--format=%s"),
+            "Promote 1 new entry and update 1 entry from the test catalog",
+        )
+        self.assertEqual(len(promote.read_entries(self.prod)), 2)
+        self.assert_clean()
+
     def test_missing_asset_and_invalid_schema_leave_repositories_untouched(self):
         self.entry(self.prod, 1, "old")
         self.entry(self.stage, 1, "new", screenshots=["screenshots/missing.png"])

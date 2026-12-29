@@ -16,12 +16,22 @@ For the maintainer, `tools/promote.py` automates that copy: it finds every
 entry that exists here but not yet in a sibling checkout of the official
 catalog, copies each entry's JSON, icon, screenshots and local trailer, and
 validates the planned changes against the official catalog's own schema
-before writing. Existing production entries keep their IDs and metadata.
+before writing. Existing production entries always keep their IDs.
 If an incoming entry's ID is already occupied or retired in production, the
 script automatically selects an unused ID for that platform in both catalogs,
 including their Git history and download caches. It renames the staging JSON
 and conflicting assets, updates their references, and migrates an unambiguous
 staging download-cache key. Shared assets are preserved when still referenced.
+
+It also updates entries that production already has. An entry is updated only
+when git history shows staging is ahead, meaning that production still holds an
+older version of the staging file (the same check covers icons, screenshots and
+trailers). Entries edited directly in production are never overwritten: the
+script lists them as `Not updated`, either because production is newer or
+because both sides changed and need a manual merge. `trusted` keeps its
+production value, and so does `prerelease` on NeoVitaDB Downloader itself
+(id 1), which is meant to differ between the two catalogs.
+
 It also restores missing production assets when the same entry in staging
 has the exact referenced file. Re-running a promotion does not duplicate
 entries that were previously renumbered.

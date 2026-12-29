@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""Promote new staging entries to the official catalog.
+"""Promote new and updated staging entries to the official catalog.
 
 Published production IDs never change. A new entry with a conflicting or
 retired platform-scoped ID gets a fresh ID from both catalogs' unused space.
 Its staging JSON and assets are renamed as needed, and the same corrected
-entry is promoted. Existing production metadata is not overwritten.
+entry is promoted.
+
+An existing production entry is updated only when staging is demonstrably
+ahead: what production has now must be an older version of the staging file,
+according to git history. Entries edited directly in production are left alone
+and reported, so a promotion never reverts a production fix. The production
+ID and the build-computed "trusted" flag are always kept.
 
 Validate the entire plan before writing. Repairs and promotions are
 committed in their respective repositories; --push publishes staging first.
@@ -31,6 +37,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PLATFORMS = ("vita", "psp")
 MAX_ID = 9999
+# Rewritten by each catalog's own build, with different rules.
+BUILD_FIELDS = {"trusted"}
+# Deliberate differences that must never reach production: the staging catalog
+# follows the store app's own pre-releases.
+STAGING_ONLY = {("vita", 1): {"prerelease"}}
 
 
 def log(msg: str) -> None:
@@ -153,6 +164,109 @@ def json_bytes(entry: dict) -> bytes:
     return (json.dumps(entry, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
+def kept_fields(entry: dict) -> set[str]:
+    """Fields whose production value survives an update."""
+    return {"id"} | BUILD_FIELDS | STAGING_ONLY.get((entry["platform"], entry["id"]), set())
+
+
+def content(entry: dict, ignored: set[str]) -> dict:
+    """What a contributor wrote; an absent optional field equals its default."""
+    return {k: v for k, v in entry.items() if k not in ignored and v not in (False, "", [])}
+
+
+def file_versions(root: Path, path: Path) -> list[tuple[int, bytes]]:
+    """Committed versions of a file as (commit time, data), newest first."""
+    versions = []
+    for line in git("log", "--format=%H %ct", "--", path.as_posix(), cwd=root).splitlines():
+        commit, when = line.split()
+        shown = subprocess.run(
+            ["git", "show", f"{commit}:{path.as_posix()}"], cwd=root, capture_output=True
+        )
+        if shown.returncode == 0:  # Fails for the commit that deleted the file.
+            versions.append((int(when), shown.stdout))
+    return versions
+
+
+def staging_status(stage: tuple[Path, Path], prod: tuple[Path, Path], stage_now, prod_now, parse) -> str:
+    """Tell which side moved on: "ahead" (staging), "behind" or "diverged"."""
+    def history(root, path):
+        result = []
+        for when, data in file_versions(root, path):
+            try:
+                result.append((when, parse(data)))
+            except ValueError:
+                continue  # A past version that was not valid JSON.
+        return result
+
+    def since(versions, current):
+        """When the current content was introduced; uncommitted edits are newest."""
+        when = float("inf")
+        for committed, data in versions:
+            if data != current:
+                break
+            when = committed
+        return when
+
+    stage_history, prod_history = history(*stage), history(*prod)
+    prod_is_old = any(data == prod_now for _, data in stage_history)
+    stage_is_old = any(data == stage_now for _, data in prod_history)
+    if prod_is_old and stage_is_old:  # One side went back to an earlier version.
+        return "ahead" if since(stage_history, stage_now) > since(prod_history, prod_now) else "behind"
+    return "ahead" if prod_is_old else "behind" if stage_is_old else "diverged"
+
+
+def plan_update(test_dir: Path, prod_dir: Path, path: Path, original: dict,
+                prod_path: Path, existing: dict, shared: Counter, prod_changes: dict):
+    """Return (updated entry, asset changes, changed names), or None to leave it."""
+    label = f"[{original['platform']}] {existing['id']}: {prod_path.name}"
+    kept = kept_fields(existing)
+    stage_now, prod_now = content(original, kept), content(existing, kept)
+    entry = existing
+    changed = sorted(k for k in stage_now.keys() | prod_now.keys() if stage_now.get(k) != prod_now.get(k))
+    if changed:
+        status = staging_status(
+            (test_dir, path), (prod_dir, prod_path), stage_now, prod_now,
+            lambda data: content(json.loads(data), kept),
+        )
+        if status != "ahead":
+            reason = "production is newer" if status == "behind" else "edited on both sides, merge by hand"
+            log(f"  Not updated {label} ({', '.join(changed)}): {reason}")
+            return None
+        entry = {k: v for k, v in original.items() if k not in kept}
+        # Keep production's own values, in the usual field order.
+        order = list(original) + [k for k in existing if k not in original]
+        entry = {
+            k: existing[k] if k in kept else entry[k]
+            for k in order if (k in existing if k in kept else k in entry)
+        }
+
+    updates = {}
+    own = set(assets(existing))
+    for source in assets(entry):
+        data = planned_data(test_dir, {}, source)
+        current = planned_data(prod_dir, prod_changes, source)
+        if data is None:
+            if current is None and changed:
+                raise SystemExit(f"{path}: missing asset {source}")
+            continue
+        if current == data:
+            continue
+        if current is not None:
+            if shared[source] > (source in own):
+                log(f"  Not updated {label}: {source} is used by another production entry")
+                return None
+            status = staging_status(
+                (test_dir, source), (prod_dir, source), data, current, bytes
+            )
+            if status != "ahead":
+                reason = "production is newer" if status == "behind" else "edited on both sides"
+                log(f"  Not updated {label}: {source}, {reason}")
+                return None
+        updates[source] = data
+        changed.append(source.as_posix())
+    return (entry, updates, changed) if changed else None
+
+
 def planned_data(root: Path, changes: dict, path: Path) -> bytes | None:
     if path in changes:
         return changes[path]
@@ -196,7 +310,8 @@ def plan_promotion(test_dir: Path, prod_dir: Path):
     reserved_assets = set(stage_refs) | prod_refs
     prod_icon_names = {e["icon"] for _, e in prod_entries}
     stage_icon_counts = Counter(e["icon"] for _, e in test_entries)
-    promoted = []
+    prod_shared = Counter(asset for _, e in prod_entries for asset in set(assets(e)))
+    promoted, updated = [], []
     cache_changed = False
 
     for path, original in test_entries:
@@ -217,6 +332,27 @@ def plan_promotion(test_dir: Path, prod_dir: Path):
                     if data is not None:
                         prod_changes[source] = data
                         log(f"  Restore missing production asset: {source}")
+            # The same app can be listed twice; the ID tells the listings apart.
+            matches = [m for m in matches if m[1]["id"] == old_id] or matches
+            if len(matches) > 1:
+                log(f"  Not updated {path.name}: matches several production entries")
+                continue
+            prod_path, existing = matches[0]
+            update = plan_update(
+                test_dir, prod_dir, path, original, prod_path, existing, prod_shared, prod_changes
+            )
+            if update:
+                entry, asset_changes, changed = update
+                prod_changes.update(asset_changes)
+                if entry != existing:
+                    prod_changes[prod_path] = json_bytes(entry)
+                    prod_final[prod_path] = entry
+                # New entries planned later must not reuse these names.
+                prod_refs.update(assets(entry))
+                prod_shared.update(set(assets(entry)) - set(assets(existing)))
+                prod_icon_names.add(entry["icon"])
+                updated.append((platform, entry, changed))
+                log(f"  Update [{platform}] {entry['id']}: {prod_path.name} ({', '.join(changed)})")
             continue
 
         entry = dict(original)
@@ -303,7 +439,7 @@ def plan_promotion(test_dir: Path, prod_dir: Path):
 
     if cache_changed:
         stage_changes[Path("cache/downloads.json")] = json_bytes(dict(sorted(stage_cache.items())))
-    return promoted, stage_changes, prod_changes, list(stage_final.items()), list(prod_final.items())
+    return promoted, updated, stage_changes, prod_changes, list(stage_final.items()), list(prod_final.items())
 
 
 def load_prod_build_catalog(prod_dir: Path):
@@ -363,12 +499,24 @@ def commit_changes(root: Path, changes: dict, message: str) -> None:
         raise
 
 
-def commit_message(promoted: list[tuple[str, dict]]) -> str:
-    if not promoted:
+def commit_message(promoted: list[tuple[str, dict]], updated: list[tuple[str, dict, list[str]]]) -> str:
+    if not promoted and not updated:
         return "Restore missing catalog assets from staging"
-    count = len(promoted)
-    title = f"Promote {count} new {'entry' if count == 1 else 'entries'} from the test catalog"
+
+    def count(items, prefix=""):
+        return f"{len(items)} {prefix}{'entry' if len(items) == 1 else 'entries'}"
+
+    parts = []
+    if promoted:
+        parts.append(f"Promote {count(promoted, 'new ')}")
+    if updated:
+        parts.append(f"{'update' if parts else 'Update'} {count(updated)}")
+    title = " and ".join(parts) + " from the test catalog"
     lines = [f"- {entry['name']} ({platform}, id {entry['id']})" for platform, entry in promoted]
+    lines += [
+        f"- {entry['name']} ({platform}, id {entry['id']}): updated {', '.join(changed)}"
+        for platform, entry, changed in updated
+    ]
     return title + "\n\n" + "\n".join(lines) + "\n"
 
 
@@ -398,7 +546,7 @@ def main() -> None:
     elif not args.no_sync:
         log("Dry run uses the current local checkouts without fetching or merging.")
 
-    promoted, stage_changes, prod_changes, stage_entries, prod_entries = plan_promotion(test_dir, prod_dir)
+    promoted, updated, stage_changes, prod_changes, stage_entries, prod_entries = plan_promotion(test_dir, prod_dir)
     if not prod_changes:
         log("Nothing new to promote.")
         return
@@ -411,14 +559,14 @@ def main() -> None:
     validator.validate(prod_entries)
     if stage_changes:
         validator.validate(stage_entries)
-    log(f"Validated {len(promoted)} new entries; {len(stage_changes)} staging and {len(prod_changes)} production file changes.")
+    log(f"Validated {len(promoted)} new and {len(updated)} updated entries; {len(stage_changes)} staging and {len(prod_changes)} production file changes.")
     if args.dry_run:
         return
 
     if stage_changes:
         commit_changes(test_dir, stage_changes, "Repair catalog IDs and assets before promotion")
         log(f"Committed staging repairs in {test_dir}")
-    message = commit_message(promoted)
+    message = commit_message(promoted, updated)
     try:
         commit_changes(prod_dir, prod_changes, message)
     except BaseException:
