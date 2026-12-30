@@ -5,7 +5,7 @@
   "category": "port",
   "platform": "vita",
   "titleid": "GASHV0001",
-  "repo": "robin994/PSVita-Releases",
+  "repo": "robin994/zatchbell-vita-recomp",
   "asset": "zatch-bell-mamodo-fury-v*.vpk",
   "prerelease": false,
   "icon": "2871-zatch-bell-mamodo-fury.png",
